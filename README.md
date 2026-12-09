@@ -44,7 +44,7 @@ Needs `bash` and `python3`. macOS and Linux.
 | File | Role |
 |---|---|
 | `bin/wait-for.sh` | The poller. `start`, `list`, `ack`, `cancel`. State in `~/.claude/state/waits/<session>/`. |
-| `hooks/stop_while_waiting.py` | The decision engine, shared by every harness. Blocks the turn when a wait finished but was not acknowledged, when a wait is open but its poller died, or when the last message says "waiting for …" and no poller exists (fires once, never loops). `--hold` keeps the turn open on harnesses without background wake-up; `--check` is the CLI the JS adapters call. |
+| `hooks/stop_while_waiting.py` | The decision engine, shared by every harness. Blocks the turn when a wait finished but was not acknowledged, when a wait is open but its poller died, or when the last message says "waiting for …" and no poller exists (fires once, never loops; skipped while the session has a live recurring `/loop`). `--hold` keeps the turn open on harnesses without background wake-up; `--check` is the CLI the JS adapters call. |
 | `hooks/block_poll_loops.py` | Denies `for/while/until … sleep N` loops and points to the helper. Same JSON contract on Claude Code and Codex; the JS adapters feed it the command. |
 | `hooks/claude-hooks.json`, `hooks/codex-hooks.json` | Hook wiring for the two JSON-hook harnesses. |
 | `opencode/wait-for.mjs` | OpenCode plugin (v1 API): `wait_for` tool, bash guard, idle handler, per-session env. |

@@ -18,6 +18,7 @@ on something external (once per stop). A live poller lets the turn end on harnes
 the agent when a background command exits. Fails open.
 """
 import argparse
+import calendar
 import glob
 import json
 import os
@@ -99,6 +100,39 @@ def scan(sessions):
     return dead, unhandled, live
 
 
+LOOP_TTL = 7 * 86400
+
+
+def live_loops(path):
+    """Prompts of recurring CronCreate jobs (/loop) of this session that are not deleted or expired."""
+    uses, loops = {}, {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "Cron" not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                for b in (o.get("message") or {}).get("content") or []:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "tool_use" and b.get("name") in ("CronCreate", "CronDelete"):
+                        uses[b.get("id")] = (b["name"], b.get("input") or {})
+                        if b["name"] == "CronDelete":
+                            for v in (b.get("input") or {}).values():
+                                loops.pop(str(v), None)
+                    elif b.get("type") == "tool_result" and uses.get(b.get("tool_use_id"), ("",))[0] == "CronCreate":
+                        res, inp = o.get("toolUseResult"), uses[b["tool_use_id"]][1]
+                        if isinstance(res, dict) and res.get("recurring") and res.get("id") and not b.get("is_error"):
+                            ts = calendar.timegm(time.strptime(o.get("timestamp", "")[:19], "%Y-%m-%dT%H:%M:%S"))
+                            loops[res["id"]] = (inp.get("prompt", ""), ts)
+    except Exception:
+        return []
+    return [p for p, ts in loops.values() if time.time() - ts < LOOP_TTL]
+
+
 def decide(sessions, text, nudged, hold=0, start_hint=""):
     dead, unhandled, live = scan(sessions)
     if live and hold > 0 and not unhandled and not dead:
@@ -164,6 +198,8 @@ def main():
         start_hint = " (run it detached: append `>/dev/null 2>&1 &`; the Stop hook keeps the session alive until it finishes)"
     else:
         start_hint = " via Bash with run_in_background=true"
+    if live_loops(data.get("transcript_path") or ""):
+        text = ""
     print(json.dumps(decide([session], text, nudged, hold, start_hint), ensure_ascii=False))
 
 
