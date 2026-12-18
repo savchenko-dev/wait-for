@@ -5,8 +5,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${PLUGIN_ROOT}/hooks/stop_while_waiting.py\" --hold 3300",
-            "timeout": 3600
+            "command": "python3 \"${PLUGIN_ROOT}/hooks/stop_while_waiting.py\" --codex",
+            "timeout": 10
           }
         ]
       }
@@ -16,8 +16,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${PLUGIN_ROOT}/hooks/stop_while_waiting.py\" --hold 3300",
-            "timeout": 3600
+            "command": "python3 \"${PLUGIN_ROOT}/hooks/stop_while_waiting.py\" --codex",
+            "timeout": 10
           }
         ]
       }
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${PLUGIN_ROOT}/hooks/block_poll_loops.py\"",
+            "command": "python3 \"${PLUGIN_ROOT}/hooks/block_poll_loops.py\" --codex",
             "timeout": 10
           }
         ]

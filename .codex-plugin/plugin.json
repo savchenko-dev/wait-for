@@ -1,7 +1,7 @@
 {
   "name": "wait-for",
-  "version": "1.1.0",
-  "description": "Agents finish the job even when they have to wait: a poller for external events (PR comments, access grants, deploys, data) plus a Stop hook that keeps the session alive until the wait is handled.",
+  "version": "1.2.0",
+  "description": "Agents finish the job even when they have to wait: a background poller for external events with delivery to the original Codex thread.",
   "author": { "name": "Danil Savchenko", "url": "https://github.com/savchenko-dev" },
   "homepage": "https://github.com/savchenko-dev/wait-for",
   "repository": "https://github.com/savchenko-dev/wait-for",
@@ -12,7 +12,7 @@
   "interface": {
     "displayName": "wait-for",
     "shortDescription": "Keep working while waiting on external events",
-    "longDescription": "A poller for review comments, access grants, deploys and data, plus a Stop hook that holds the session open until the wait is handled.",
+    "longDescription": "A poller for review comments, access grants, deploys and data with results delivered to the original Codex thread via codex queue --resume.",
     "developerName": "Danil Savchenko",
     "category": "Productivity",
     "capabilities": ["Instructions", "Lifecycle hooks"],

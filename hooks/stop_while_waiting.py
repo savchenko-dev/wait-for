@@ -2,9 +2,10 @@
 """Decision engine for "do not end the turn while an external wait is unhandled".
 
 Modes
-  (default)         Claude Code / Codex hook: reads the Stop|SubagentStop JSON on stdin, prints
+  (default)         Claude Code hook: reads the Stop|SubagentStop JSON on stdin, prints
                     {"decision":"block","reason":...} or {} (Codex requires JSON on allow).
-  --hold SECONDS    Codex: there is no background wake-up, so while a poller is alive the hook
+  --codex           Allows background waits and results queued to the original Codex thread.
+  --hold SECONDS    Foreground adapter: while a poller is alive the hook
                     keeps the turn open, watching the state files until a wait finishes or the
                     hold expires. Then it blocks with the result, or with "still waiting, end
                     the turn again" so the next hold starts. Bounded by the waits' deadlines.
@@ -58,7 +59,12 @@ NO_WAIT_PHRASES = re.compile(
 
 def alive(pid):
     try:
-        os.kill(int(pid), 0)
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
         return True
     except Exception:
         return False
@@ -84,7 +90,7 @@ def last_assistant_text(path):
     return text
 
 
-def scan(sessions):
+def scan(sessions, codex_queue=False):
     dead, unhandled, live = [], [], []
     for session in sessions:
         for p in glob.glob(os.path.join(ROOT, session, "*.json")):
@@ -93,9 +99,16 @@ def scan(sessions):
             except Exception:
                 continue
             st = s.get("status")
-            if st == "waiting":
+            if st == "starting" and s.get("codex_background"):
+                (live if time.time() - s.get("started", 0) < 30 else dead).append(s)
+            elif st == "waiting":
                 (live if alive(s.get("pid", 0)) else dead).append(s)
             elif st in ("done", "timeout"):
+                if codex_queue and s.get("codex_background"):
+                    delivery = s.get("delivery")
+                    if delivery in ("queued", "queued_with_warning") or (delivery == "pending" and alive(s.get("pid", 0))):
+                        live.append(s)
+                        continue
                 unhandled.append(s)
     return dead, unhandled, live
 
@@ -133,13 +146,15 @@ def live_loops(path):
     return [p for p, ts in loops.values() if time.time() - ts < LOOP_TTL]
 
 
-def decide(sessions, text, nudged, hold=0, start_hint=""):
-    dead, unhandled, live = scan(sessions)
+def decide(sessions, text, nudged, hold=0, start_hint="", codex_queue=False):
+    if codex_queue and nudged:
+        return {}
+    dead, unhandled, live = scan(sessions, codex_queue)
     if live and hold > 0 and not unhandled and not dead:
         end = time.time() + hold
         while time.time() < end:
             time.sleep(min(5, max(1, end - time.time())))
-            dead, unhandled, live = scan(sessions)
+            dead, unhandled, live = scan(sessions, codex_queue)
             if unhandled or dead or not live:
                 break
         else:
@@ -174,6 +189,7 @@ def decide(sessions, text, nudged, hold=0, start_hint=""):
 def main():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--hold", type=int, default=0)
+    ap.add_argument("--codex", action="store_true")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--session", action="append", default=[])
     ap.add_argument("--text", default="")
@@ -182,25 +198,28 @@ def main():
     a = ap.parse_args()
     if a.check:
         sessions = a.session or ["nosession"]
-        print(json.dumps(decide(sessions, a.text, a.nudged, a.hold, a.start_hint), ensure_ascii=False))
+        print(json.dumps(decide(sessions, a.text, a.nudged, a.hold, a.start_hint, a.codex), ensure_ascii=False))
         return
     try:
         data = json.load(sys.stdin)
     except Exception:
         print("{}")
         return
-    session = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "nosession"
+    session = ((data.get("agent_id") if a.codex else None) or data.get("session_id")
+               or os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "nosession")
     text = data.get("last_assistant_message") or last_assistant_text(data.get("transcript_path") or "")
     hold = a.hold if not data.get("stop_hook_active") or a.hold else 0
     nudged = bool(data.get("stop_hook_active")) and not a.hold
     start_hint = ""
-    if a.hold:
+    if a.codex:
+        start_hint = " directly; the helper schedules a background job and queues the result to this thread"
+    elif a.hold:
         start_hint = " (run it detached: append `>/dev/null 2>&1 &`; the Stop hook keeps the session alive until it finishes)"
     else:
         start_hint = " via Bash with run_in_background=true"
     if live_loops(data.get("transcript_path") or ""):
         text = ""
-    print(json.dumps(decide([session], text, nudged, hold, start_hint), ensure_ascii=False))
+    print(json.dumps(decide([session], text, nudged, hold, start_hint, a.codex), ensure_ascii=False))
 
 
 if __name__ == "__main__":

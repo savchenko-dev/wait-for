@@ -23,12 +23,22 @@ the agent when it exits. Use that.
      ```
 
    - **OpenCode / pi**: call the `wait_for` tool with `action=start`, `id`, `what`, `check`, `every`, `for`.
-   - **Codex**: run the same command detached, appending `>/dev/null 2>&1 &`. The Stop hook keeps
-     the session alive until the poller finishes.
+   - **Codex**: run the helper directly. It schedules a background job and returns immediately:
 
-3. End the turn, saying what you are waiting for: condition, interval, deadline.
-4. When it exits (0 = condition met, 2 = deadline) you are woken up. Read its output, do the
-   next step, then acknowledge: `${CLAUDE_PLUGIN_ROOT}/bin/wait-for.sh ack <id>` or `wait_for(action=ack)`. On a timeout, tell the
+     ```bash
+     ${PLUGIN_ROOT}/bin/wait-for.sh start --id pr-123-comments --what "new review comments on PR 123" \
+       --every 300 --for 2d -- '<check command>'
+     ```
+
+     On plugin installations, if `PLUGIN_ROOT` is unavailable, resolve the helper relative to
+     this skill (`../../bin/wait-for.sh`). It sends the outcome to the original thread through
+     `codex queue --resume`.
+
+3. Verify `list` shows the wait, then continue work or end the turn, saying what you are waiting
+   for: condition, interval, deadline.
+4. On completion or timeout you are woken up. In Codex, read the recorded outcome with
+   `${PLUGIN_ROOT}/bin/wait-for.sh result <id>`. Handle the result and acknowledge with the
+   same helper's `ack <id>` (or `wait_for(action=ack)` on OpenCode/pi). On a timeout, tell the
    user and stop; never poll forever.
 
 ## Rules
@@ -40,5 +50,6 @@ the agent when it exits. Use that.
   no record and no deadline.
 - One `start` per condition, distinct `--id`s. `wait-for.sh list` shows what is open.
 - The Stop hook refuses to end a turn while a wait is finished but not acknowledged, or while a
-  wait is open but its poller is dead.
+  wait is open but its poller is dead. In Codex, registered jobs and queued results allow the turn
+  to end, and a failed watch is reported once per stop.
 - Long waits need the machine awake (`caffeinate` on macOS, `systemd-inhibit` on Linux).

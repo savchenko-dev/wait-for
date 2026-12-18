@@ -1,24 +1,26 @@
 #!/usr/bin/env bash
-# wait-for: block until an external condition holds, and record the wait so the Stop hook
-# can refuse to end the agent's turn while it is unhandled.
+# wait-for: poll an external condition and record the wait. In Codex, start schedules a
+# background job and queues the result to the original thread.
 #
 #   wait-for.sh start --id <slug> --what "<human text>" [--every 120] [--for 24h] -- <check cmd...>
 #       runs <check cmd> via `bash -c` every --every seconds until it exits 0 (-> exit 0, status done)
-#       or the --for deadline passes (-> exit 2, status timeout). Run it in the background.
+#       or the --for deadline passes (-> exit 2, status timeout). In Codex, start returns after scheduling.
 #   wait-for.sh list                  waits of this session
-#   wait-for.sh ack <slug>            the result was handled; forget the wait (stops a live poller)
-#   wait-for.sh cancel <slug>         same as ack, for a wait you no longer need
+#   wait-for.sh result <slug>         recorded Codex probe outcome and delivery status
+#   wait-for.sh ack <slug>            the result was handled; forget the wait
+#   wait-for.sh cancel <slug>         stop an active wait you no longer need
 #
 # State: $WAIT_FOR_STATE_DIR/<session>/<slug>.json
 #   WAIT_FOR_STATE_DIR  default ${CLAUDE_CONFIG_DIR:-~/.claude}/state/waits
-#   session             $WAIT_FOR_SESSION, else $CLAUDE_CODE_SESSION_ID, else "nosession"
+#   session             $WAIT_FOR_SESSION, else $CODEX_THREAD_ID, else $CLAUDE_CODE_SESSION_ID, else "nosession"
 set -u
 CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 ROOT="${WAIT_FOR_STATE_DIR:-$CFG/state/waits}"
-SESSION="${WAIT_FOR_SESSION:-${CLAUDE_CODE_SESSION_ID:-nosession}}"
+SESSION="${WAIT_FOR_SESSION:-${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-nosession}}}"
 DIR="$ROOT/$SESSION"
 MIN_EVERY="${WAIT_FOR_MIN_EVERY:-15}"
-mkdir -p "$DIR"
+CODEX_WORKER="$(dirname "$0")/wait-for-codex.py"
+mkdir -p "$DIR" || exit 1
 
 die() { echo "wait-for: $*" >&2; exit 64; }
 
@@ -70,8 +72,16 @@ cmd_start() {
   [ $# -gt 0 ] || die "check command is required after --"
   [[ "$id" =~ ^[A-Za-z0-9._-]+$ ]] || die "--id must be a slug (letters, digits, . _ -)"
   [ "$every" -ge "$MIN_EVERY" ] || die "--every below ${MIN_EVERY}s hammers the remote side"
-  local check="$*" deadline=$(( $(date +%s) + $(to_seconds "$for_") ))
+  local check="$*" duration
+  duration="$(to_seconds "$for_")" || die "bad duration: $for_"
+  [ "$duration" -gt 0 ] || die "deadline must be in the future"
+  local deadline=$(( $(date +%s) + duration ))
   FILE="$DIR/$id.json"
+  if [ -n "${CODEX_THREAD_ID:-}" ] && [ "$SESSION" = "$CODEX_THREAD_ID" ]; then
+    [ ! -e "$FILE" ] || die "wait '$id' already exists; inspect it before reusing this id"
+    python3 "$CODEX_WORKER" start "$FILE" "$SESSION" "$id" "$what" "$every" "$duration" "$check"
+    return $?
+  fi
   if [ -f "$FILE" ]; then
     local old; old=$(pid_of "$FILE")
     [ "$old" -gt 0 ] && kill -0 "$old" 2>/dev/null && die "wait '$id' already has a live poller (pid $old); ack or cancel it first"
@@ -109,18 +119,39 @@ for p in sorted(glob.glob(os.path.join(d, "*.json"))):
     try: s = json.load(open(p))
     except Exception: continue
     alive = False
-    try: os.kill(int(s.get("pid", 0)), 0); alive = True
+    try:
+        pid = int(s.get("pid", 0))
+        if pid > 0: os.kill(pid, 0); alive = True
+    except PermissionError: alive = True
     except Exception: pass
     age = int(time.time()) - int(s.get("started", time.time()))
+    route = f' delivery={s.get("delivery", "?")} (codex queue --resume)' if s.get("codex_background") else ""
+    poller = "alive" if alive else "scheduled" if s.get("status") == "starting" and age < 30 else "dead"
     rows.append(f'{str(s.get("id") or os.path.basename(p)[:-5]):24} {str(s.get("status") or "?"):9} '
-                f'poller={"alive" if alive else "dead":5} polls={s.get("polls",0):<4} age={age//60}m  {s.get("what","")}')
+                f'poller={poller:9} polls={s.get("polls",0):<4} age={age//60}m{route}  {s.get("what","")}')
 print("\n".join(rows) if rows else "no waits")
 PY
 }
 
+codex_job() {
+  [ -f "$1" ] && python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1])).get("launch_label"))' "$1"
+}
+
+cmd_result() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9._-]+$ ]] || die "slug required"
+  python3 - "$DIR/$1.json" <<'PYRESULT'
+import json, sys
+s = json.load(open(sys.argv[1]))
+print(json.dumps({k: s[k] for k in ("id", "status", "polls", "last_exit", "last_result", "delivery", "delivery_error") if k in s}, ensure_ascii=False))
+PYRESULT
+}
+
 cmd_ack() {
-  [ -n "${1:-}" ] || die "slug required"
+  local action="$1"
+  shift
+  [[ "${1:-}" =~ ^[A-Za-z0-9._-]+$ ]] || die "slug required"
   local f="$DIR/$1.json" pid=0
+  if codex_job "$f"; then python3 "$CODEX_WORKER" "$action" "$f"; return $?; fi
   [ -f "$f" ] && pid=$(pid_of "$f")
   if [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; sleep 0.2; fi
   rm -f "$f" && echo "wait-for[$1]: acknowledged"
@@ -129,6 +160,7 @@ cmd_ack() {
 case "${1:-}" in
   start) shift; cmd_start "$@";;
   list) cmd_list;;
-  ack|cancel) shift; cmd_ack "$@";;
+  result) shift; cmd_result "$@";;
+  ack|cancel) action="$1"; shift; cmd_ack "$action" "$@";;
   *) sed -n '2,15p' "$0" >&2; exit 64;;
 esac

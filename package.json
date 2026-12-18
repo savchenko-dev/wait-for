@@ -1,6 +1,6 @@
 {
   "name": "wait-for-agent",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Agents finish the job even when they have to wait: a poller for external events plus hooks that keep the session on the task. Claude Code, Codex, OpenCode, pi.",
   "license": "MIT",
   "repository": "github:savchenko-dev/wait-for",

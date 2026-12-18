@@ -8,8 +8,8 @@ Without this, the agent writes *"I'll check back once the reviewer replies"* and
 The task is stranded until you come back to the keyboard.
 
 With this, the agent starts a **background poller** and ends its turn. When the poller
-exits, the agent is woken up, handles the result and carries on. A **stop hook** refuses to
-let a turn end while a wait is unhandled, and a **tool guard** turns hand-rolled
+exits, the agent is woken up, handles the result and carries on. A **stop hook** detects
+unhandled results and failed pollers, and a **tool guard** turns hand-rolled
 `for … sleep` loops into the helper.
 
 ```text
@@ -24,7 +24,7 @@ agent:  (re-invoked) reads data.json, reports the answer, wait-for.sh ack data
 | Harness | How | Wake-up mechanism |
 |---|---|---|
 | **Claude Code** | `/plugin install wait-for --marketplace savchenko-dev/wait-for` | `run_in_background` Bash; the harness re-invokes the agent when the poller exits |
-| **Codex** | `codex plugin marketplace add savchenko-dev/wait-for`, then `codex plugin add wait-for@savchenko-dev`, then trust the hooks in `/hooks` | No background wake-up in Codex. The `Stop` hook runs in `--hold` mode: it keeps the turn open, watching the wait, and continues the turn when the poller finishes |
+| **Codex** | `codex plugin marketplace add savchenko-dev/wait-for`, then `codex plugin add wait-for@savchenko-dev`, then trust the hooks in `/hooks` | A background job sends completion or timeout to the original thread via `codex queue --resume`. The session can continue working or end its turn while the job runs |
 | **OpenCode** | `./install.sh opencode`, or copy `opencode/wait-for.mjs` into `~/.config/opencode/plugins/` and list it under `"plugin"` in `opencode.json` | Native `wait_for` tool spawns the poller; on exit the plugin prompts the session. The idle event re-checks open waits |
 | **pi** | `pi install git:github.com/savchenko-dev/wait-for`, or `./install.sh pi` | Native `wait_for` tool; on exit `pi.sendMessage(…, {triggerTurn: true})`. In print mode (`-p`) the `agent_before_settle` hook holds the run instead |
 
@@ -37,14 +37,21 @@ git clone https://github.com/savchenko-dev/wait-for
 ```
 
 Shared files land in `~/.config/wait-for`; each harness gets its adapter and the skill.
-Needs `bash` and `python3`. macOS and Linux.
+Needs `bash` and Python 3.8 or later. macOS and Linux.
+
+Codex background waits additionally need a recent CLI supporting `codex queue --resume`, and
+launchd (macOS) or a running systemd user manager (Linux). Start the helper directly. If Codex's
+sandbox requires approval to register a background job, use its normal approval mechanism.
+Probes run from their original working directory with the original `PATH`. Use credentials
+available to the background job through your configured CLI or credential store.
 
 ## What is inside
 
 | File | Role |
 |---|---|
-| `bin/wait-for.sh` | The poller. `start`, `list`, `ack`, `cancel`. State in `~/.claude/state/waits/<session>/`. |
-| `hooks/stop_while_waiting.py` | The decision engine, shared by every harness. Blocks the turn when a wait finished but was not acknowledged, when a wait is open but its poller died, or when the last message says "waiting for …" and no poller exists (fires once, never loops; skipped while the session has a live recurring `/loop`). `--hold` keeps the turn open on harnesses without background wake-up; `--check` is the CLI the JS adapters call. |
+| `bin/wait-for.sh` | The poller. `start`, `list`, `result`, `ack`, `cancel`. State in `~/.claude/state/waits/<session>/`. |
+| `bin/wait-for-codex.py` | Registers and runs Codex background jobs, records probe outcomes, and queues completion or timeout to the original thread. |
+| `hooks/stop_while_waiting.py` | The decision engine, shared by every harness. Blocks the turn when a wait finished but was not acknowledged, when a wait is open but its poller died, or when the last message says "waiting for …" and no poller exists (fires once; skipped while the session has a live recurring `/loop`). `--codex` allows registered background jobs and queued results. `--hold` keeps the turn open in pi print mode; `--check` is the CLI the JS adapters call. |
 | `hooks/block_poll_loops.py` | Denies `for/while/until … sleep N` loops and points to the helper. Same JSON contract on Claude Code and Codex; the JS adapters feed it the command. |
 | `hooks/claude-hooks.json`, `hooks/codex-hooks.json` | Hook wiring for the two JSON-hook harnesses. |
 | `opencode/wait-for.mjs` | OpenCode plugin (v1 API): `wait_for` tool, bash guard, idle handler, per-session env. |
@@ -59,20 +66,24 @@ wait-for.sh start --id pr-123-comments --what "new review comments on PR 123" \
 ```
 
 - Runs the check command via `bash -c` every `--every` seconds (minimum 15).
-- Exits **0** when the check exits 0 (status `done`), **2** at the `--for` deadline (status
-  `timeout`). Durations: `90`, `90s`, `15m`, `2h`, `1d`. Default deadline is 24h.
-- `ack <id>` forgets the wait and stops a live poller. `list` shows what is open.
-- Each Claude session (and each subagent) has its own state directory, so waits never
-  collide.
+- Durations: `90`, `90s`, `15m`, `2h`, `1d`. Default deadline is 24h. Outside Codex, the
+  poller exits **0** when the check exits 0 (`done`), **2** at the deadline (`timeout`).
+- In Codex, `start` returns after registration. Use `list` to see the job and delivery status,
+  `result <id>` to read its recorded outcome, `ack <id>` to acknowledge a finished wait,
+  and `cancel <id>` to stop a wait early. An accepted queue message may report a resume
+  warning, in which case it remains queued for the original thread.
+- Each harness session has its own state directory, including Codex threads selected by
+  `CODEX_THREAD_ID`.
 
-The agent is expected to run `start` via the Bash tool with `run_in_background: true`.
-That is what makes the harness wake it up on exit.
+In Claude Code, run `start` via the Bash tool with `run_in_background: true` so the harness
+wakes the agent on exit. Codex schedules the job itself and uses its native message queue.
 
 ### Configuration (environment)
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `WAIT_FOR_STATE_DIR` | `$CLAUDE_CONFIG_DIR/state/waits` | Where waits are recorded |
+| `WAIT_FOR_SESSION` | `$CODEX_THREAD_ID`, then `$CLAUDE_CODE_SESSION_ID`, then `nosession` | Session directory override for adapters |
 | `WAIT_FOR_MIN_EVERY` | `15` | Smallest allowed interval, seconds |
 | `WAIT_FOR_MIN_LOOP_SLEEP` | `3` | Loops with `sleep` at or above this are denied |
 | `WAIT_FOR_BIN` | `~/.claude/hooks/wait-for.sh` | Helper path shown in hook messages (manual install) |
@@ -101,8 +112,11 @@ interval and a 5-minute deadline, the settle hook held the run until the file ap
 model read the value and acknowledged the wait. On **OpenCode** (same model, a `serve` session
 driven over HTTP) the model called `wait_for`, was prompted by the plugin when the poller
 exited, acknowledged the wait and read the file. In one-shot `opencode run` the process exits
-at idle, so the wake-up has nothing to prompt; use a session (TUI or `serve`). **Codex** was not available on the test machine; its hooks share the exact JSON contract
-with Claude Code's, and the hold mode was exercised directly against the engine.
+at idle, so the wake-up has nothing to prompt; use a session (TUI or `serve`).
+
+On **Codex** (macOS), a launchd job completed a delayed-file probe and queued the result.
+After the active turn ended, the original session woke from the queued message, read the saved result and acknowledged
+the wait. The Linux systemd backend has not been exercised on a Linux host.
 
 Known gaps: a model can still poll from `python -c … time.sleep`; nothing catches that.
 Pollers freeze when the laptop sleeps, so keep it awake for long waits (`caffeinate -i` on
